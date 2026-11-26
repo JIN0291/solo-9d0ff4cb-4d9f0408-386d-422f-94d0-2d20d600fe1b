@@ -6,11 +6,14 @@
       builds/<build_id>/
         src/<project-relative paths>   # 本次提交的源码快照，构建期间固定不变
         work/<source>.o                 # 链接所用对象（命中时为缓存对象的硬链接/拷贝）
-        program                        # 最终可执行文件
-        record.json                    # 构建记录（原子写）
+        warn-tmp/<source>.o             # 警告补编的临时对象，核查结束即清理
+        warnings/<source>.json          # 逐编译单元的警告记录（补编只写这里）
+        program                         # 最终可执行文件
+        record.json                     # 构建记录（原子写）
       objects/<cache_key>/             # 每个编译单元的缓存槽
         object.o
         meta.json                      # 编译器、命令、参与哈希的文件闭包
+      checks/<check_id>.json           # 合并前警告核查记录
 """
 
 from __future__ import annotations
@@ -49,9 +52,11 @@ class Store:
         self.root = Path(data_dir).resolve()
         self.builds_dir = self.root / "builds"
         self.objects_dir = self.root / "objects"
+        self.checks_dir = self.root / "checks"
         self.root.mkdir(parents=True, exist_ok=True)
         self.builds_dir.mkdir(parents=True, exist_ok=True)
         self.objects_dir.mkdir(parents=True, exist_ok=True)
+        self.checks_dir.mkdir(parents=True, exist_ok=True)
 
     def build_dir(self, build_id: str) -> Path:
         return self.builds_dir / build_id
@@ -61,6 +66,18 @@ class Store:
 
     def build_work_dir(self, build_id: str) -> Path:
         return self.build_dir(build_id) / "work"
+
+    def build_warn_tmp_dir(self, build_id: str) -> Path:
+        return self.build_dir(build_id) / "warn-tmp"
+
+    def build_warnings_dir(self, build_id: str) -> Path:
+        return self.build_dir(build_id) / "warnings"
+
+    def warning_record_path(self, build_id: str, unit: str) -> Path:
+        return self.build_warnings_dir(build_id) / f"{unit}.json"
+
+    def check_record_path(self, check_id: str) -> Path:
+        return self.checks_dir / f"{check_id}.json"
 
     def build_record_path(self, build_id: str) -> Path:
         return self.build_dir(build_id) / "record.json"

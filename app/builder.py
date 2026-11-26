@@ -99,6 +99,7 @@ class IncrementalBuilder:
             "build_id": build_id,
             "status": "running",
             "compiler": self._compiler_signature,
+            "compiler_path": self.compiler,
             "include_dirs": list(spec.include_dirs),
             "cflags": list(spec.cflags),
             "program_name": spec.program_name,
@@ -217,7 +218,9 @@ class IncrementalBuilder:
                 )
 
             cmd = self._compile_command(src_abs, work_obj, src_dir, spec)
-            proc = subprocess.run(cmd, capture_output=True, text=True)
+            proc = subprocess.run(
+                cmd, capture_output=True, text=True, env=self._gcc_env()
+            )
             if proc.returncode != 0:
                 # 失败绝不写缓存槽：其他构建与后续重试仍可使用旧缓存。
                 return UnitResult(
@@ -233,6 +236,7 @@ class IncrementalBuilder:
                 "source": src_rel,
                 "source_sha256": source_hash,
                 "compiler": self._compiler_signature,
+                "compiler_path": self.compiler,
                 "include_dirs": list(spec.include_dirs),
                 "cflags": list(spec.cflags),
                 "headers": [
@@ -241,6 +245,11 @@ class IncrementalBuilder:
                 "command": cmd,
             }
             self._publish_object(slot, work_obj, meta)
+            # 真正调用 GCC 时同步落一份警告记录，后续合并核查可直接复用；
+            # 命中缓存（未调用 GCC）的单元不产生记录，由核查按需补编。
+            self._write_warning_record(
+                build_id, src_rel, cache_key, spec, cmd, proc.stderr or ""
+            )
             return UnitResult(
                 source=src_rel,
                 status="compiled",
@@ -248,6 +257,73 @@ class IncrementalBuilder:
                 object_path=str(work_obj),
                 included_headers=[h.rel_path for h in headers],
             )
+
+    # ------------------------------------------------------------------ #
+    # 供警告核查复用的键计算（与 _process_unit 内的算法严格一致）
+    # ------------------------------------------------------------------ #
+    def source_hash_for(self, src_abs: Path) -> str:
+        return sha256_file(src_abs)
+
+    def cache_key_for(
+        self,
+        src_rel: str,
+        source_hash: str,
+        headers: list[IncludedFile],
+        build: dict,
+    ) -> str:
+        payload = {
+            "v": CACHE_FORMAT_VERSION,
+            "compiler": build["compiler"],
+            "source_path": src_rel,
+            "source_sha256": source_hash,
+            "include_dirs": list(build["include_dirs"]),
+            "cflags": list(build["cflags"]),
+            "headers": [[h.rel_path, h.sha256] for h in headers],
+        }
+        blob = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        return hashlib.sha256(blob).hexdigest()
+
+    def _write_warning_record(
+        self,
+        build_id: str,
+        unit: str,
+        cache_key: str,
+        spec: BuildRequestSpec,
+        cmd: list[str],
+        stderr: str,
+    ) -> None:
+        # 延迟导入：warnings 模块反向依赖 builder 的键计算。
+        from .warnings import WARNING_FORMAT_VERSION, parse_gcc_diagnostics
+
+        src_dir = self.store.build_src_dir(build_id)
+        items = parse_gcc_diagnostics(stderr)
+        for item in items:
+            p = Path(item.file)
+            if p.is_absolute():
+                try:
+                    item.file = p.resolve().relative_to(src_dir.resolve()).as_posix()
+                except (ValueError, OSError):
+                    pass  # 系统头路径保留原样
+        record = {
+            "format_version": WARNING_FORMAT_VERSION,
+            "build_id": build_id,
+            "unit": unit,
+            "cache_key": cache_key,
+            "compiler": self._compiler_signature,
+            "compiler_path": self.compiler,
+            "include_dirs": list(spec.include_dirs),
+            "cflags": list(spec.cflags),
+            "command": cmd,
+            "warning_count": len(items),
+            "warnings": [item.to_dict() for item in items],
+        }
+        try:
+            self.store.write_json_atomic(
+                self.store.warning_record_path(build_id, unit), record
+            )
+        except OSError:
+            # 警告记录失败不影响构建主流程；核查时会按缺记录补编。
+            pass
 
     def _cache_key(
         self,
@@ -282,6 +358,13 @@ class IncrementalBuilder:
             cmd += ["-I", str(src_dir / inc)]
         cmd += list(spec.cflags)
         return cmd
+
+    @staticmethod
+    def _gcc_env() -> dict[str, str]:
+        # 固定英文诊断：警告解析与分组不随容器 locale 漂移。
+        env = os.environ.copy()
+        env["LC_ALL"] = "C"
+        return env
 
     # ------------------------------------------------------------------ #
     # 缓存发布/取用（原子替换，失败不触碰旧槽）

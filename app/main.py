@@ -9,9 +9,17 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse
 
 from .builder import BuildRequestSpec, IncrementalBuilder, SourceFile
-from .models import BuildRecord, BuildRequest, CacheEntry
+from .models import (
+    BuildRecord,
+    BuildRequest,
+    CacheEntry,
+    WarningCheckRecord,
+    WarningCheckRequest,
+    WarningCheckStats,
+)
 from .sample import sample_request
 from .storage import KeyedLocks, Store, safe_rel_path
+from .warnings import CheckRequestError, WarningChecker
 
 DATA_DIR = os.environ.get("DATA_DIR", "./data")
 MAX_WORKERS = int(os.environ.get("BUILD_WORKERS", "4"))
@@ -22,6 +30,7 @@ keyed_locks = KeyedLocks()
 builder = IncrementalBuilder(
     store, keyed_locks, compiler=CC, max_workers=MAX_WORKERS
 )
+checker = WarningChecker(store, keyed_locks, builder, max_workers=MAX_WORKERS)
 
 app = FastAPI(
     title="CI 增量编译 API",
@@ -71,6 +80,9 @@ def root() -> dict:
             "GET  /api/builds/{build_id}/download",
             "GET  /api/builds",
             "GET  /api/cache",
+            "POST /api/warning-checks",
+            "GET  /api/warning-checks/{check_id}",
+            "GET  /api/warning-checks",
         ],
     }
 
@@ -156,3 +168,56 @@ def list_cache() -> list[dict]:
             }
         )
     return entries
+
+
+# --------------------------------------------------------------------- #
+# 合并前 GCC 警告核查
+# --------------------------------------------------------------------- #
+@app.post(
+    "/api/warning-checks",
+    response_model=WarningCheckRecord,
+    tags=["warning-checks"],
+)
+def create_warning_check(req: WarningCheckRequest) -> dict:
+    """比较基准/候选两次成功 C 构建的 GCC 警告。
+
+    已有警告记录直接复用；缺记录的单元按原构建快照与参数补编（即使对象
+    缓存已命中）。同构建同单元的并发补编共用结果。补编失败或原 GCC 不可用
+    时返回 ``undetermined``，不落残缺记录，可原样重试。
+    """
+    try:
+        return checker.check(req.baseline_build_id, req.candidate_build_id)
+    except CheckRequestError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@app.get(
+    "/api/warning-checks",
+    response_model=list[WarningCheckRecord],
+    tags=["warning-checks"],
+)
+def list_warning_checks() -> list[dict]:
+    records = []
+    for child in sorted(store.checks_dir.iterdir(), reverse=True):
+        if child.is_file() and child.suffix == ".json":
+            records.append(store.read_json(child))
+    return records
+
+
+@app.get("/api/warning-checks/stats", response_model=WarningCheckStats,
+         tags=["warning-checks"])
+def warning_check_stats() -> dict:
+    """进程内补编/复用计数，用于验证旧缓存上的补编行为。"""
+    return checker.stats()
+
+
+@app.get(
+    "/api/warning-checks/{check_id}",
+    response_model=WarningCheckRecord,
+    tags=["warning-checks"],
+)
+def get_warning_check(check_id: str) -> dict:
+    path = store.check_record_path(check_id)
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail=f"unknown check: {check_id}")
+    return store.read_json(path)

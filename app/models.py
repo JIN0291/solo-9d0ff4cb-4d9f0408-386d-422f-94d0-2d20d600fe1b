@@ -70,3 +70,68 @@ class CacheEntry(BaseModel):
     headers: list[dict]
     compiler: str
     cflags: list[str]
+
+
+class WarningCheckRequest(BaseModel):
+    baseline_build_id: str = Field(
+        ..., description="基准（合并前）成功构建号", examples=["<build_id>"]
+    )
+    candidate_build_id: str = Field(
+        ..., description="候选（合并后）成功构建号", examples=["<build_id>"]
+    )
+
+
+class WarningLocation(BaseModel):
+    file: str
+    line: int
+    column: int | None = None
+
+
+class WarningGroup(BaseModel):
+    unit: str = Field(..., description="编译单元（工程内相对路径）")
+    file: str = Field(..., description="警告所在文件的工程内相对路径")
+    option: str | None = Field(..., description="警告选项，如 -Wunused-variable")
+    message_key: str = Field(..., description="归一化消息（数字替换为 #，忽略行号）")
+    baseline_count: int
+    candidate_count: int
+    increase: int = Field(..., description="候选相对基准的新增次数（<=0 不计为新增）")
+    candidate_locations: list[WarningLocation] = Field(
+        ..., description="该组在候选构建中的全部位置"
+    )
+
+
+class UnitCheckSide(BaseModel):
+    build_id: str
+    unit_present: bool
+    record_state: Literal["reused", "recompiled", "absent-unit", "undetermined"]
+    cache_key: str | None = None
+    warning_count: int | None = None
+    warnings: list[dict] = Field(default_factory=list)
+
+
+class UnitCheckStatus(BaseModel):
+    unit: str
+    status: Literal["ok", "undetermined"]
+    baseline: UnitCheckSide | None = None
+    candidate: UnitCheckSide | None = None
+    reason: str | None = None
+
+
+class WarningCheckRecord(BaseModel):
+    check_id: str
+    status: Literal["running", "passed", "failed", "undetermined"]
+    baseline_build_id: str
+    candidate_build_id: str
+    compiler: str
+    cflags: list[str]
+    include_dirs: list[str]
+    units: list[UnitCheckStatus]
+    groups: list[WarningGroup]
+    new_warning_groups: list[WarningGroup]
+    passed: bool
+    reason: str | None = None
+
+
+class WarningCheckStats(BaseModel):
+    recompiled_units: int
+    reused_records: int
